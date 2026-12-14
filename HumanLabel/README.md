@@ -2,6 +2,8 @@
 
 HumanLabel 把 D555 拍摄的人手操作视频转成双臂 Piper X 的 `action.csv`。
 
+需要生成逐帧的 `action_correct.csv`、按相机匹配标定、批量回传或导出人机并排视频时，参见 [Piper X 运动约束与 MuJoCo 回放](docs/PIPERX_PLAYBACK.md)。
+
 ## 环境配置
 
 在 `HumanLabel/` 目录运行。首次安装需要 Linux 和 NVIDIA GPU。

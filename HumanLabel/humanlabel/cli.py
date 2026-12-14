@@ -5,6 +5,9 @@ import importlib
 import sys
 
 COMMANDS = {
+    "constrain-piperx": ("humanlabel.piperx.piperx_constrained_retarget", "Export constrained 30 Hz labels and a 60 Hz replay CSV"),
+    "label-bucket": ("humanlabel.piperx.label_action_correct", "Label selected rclone tasks with per-camera calibration"),
+    "playback-piperx": ("humanlabel.piperx.playback", "Verify and replay frame-aligned Piper X labels in MuJoCo"),
     "label": (
         "humanlabel.workflows.pipeline",
         "EgoHand + native smoothing + context recovery + camera epose export",

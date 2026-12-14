@@ -3,7 +3,6 @@
 import csv
 import json
 import xml.etree.ElementTree as ET
-from pathlib import Path
 
 import mujoco
 import numpy as np
@@ -15,7 +14,6 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from humanlabel.export import SIDES, frame_aligned_actions, read_action_rows
-
 
 THUMB_CHAIN = slice(2, 5)
 INDEX_CHAIN = slice(6, 10)
@@ -424,6 +422,7 @@ class GraspPath:
         restarts = [neutral, *rng.uniform(arm.low, arm.high, (5, 6))]
         history = []
         previous = ((), ())
+        total, velocity = np.empty(0), np.empty((0, 6))
         for frame, position in enumerate(self.positions):
             groups = [
                 self.ik_candidates(position, target, self.rotation_weight[frame],
@@ -547,9 +546,20 @@ def load_base_transforms(path):
 class PiperXRetargeter:
     """Fit both grippers to a calibrated episode, reusing the model per worker."""
 
-    def __init__(self, transforms, urdf, gripper_xacro, gripper_limits):
+    def __init__(self, transforms, urdf, gripper_xacro, gripper_limits, *, device=None):
         self.transforms = transforms
-        self.arm = PiperKinematics(urdf)
+        self.device = device
+        if device is None:
+            self.arm = PiperKinematics(urdf)
+            self.joint_low, self.joint_high = self.arm.low, self.arm.high
+            self.joint_speed = self.arm.speed_limits
+        else:
+            from humanlabel.workflows.piperx_cuda_kinematics import CudaPiperKinematics
+
+            self.arm = CudaPiperKinematics(urdf, device=device)
+            self.joint_low = self.arm.low.cpu().numpy()
+            self.joint_high = self.arm.high.cpu().numpy()
+            self.joint_speed = self.arm.speed_limits.cpu().numpy()
         assembly = ET.parse(gripper_xacro)
         self.offset, self.crossbar_offset = gripper_offsets(assembly)
         hardware_limit = float(assembly.find("joint[@name='gripper']/limit").get("upper"))
@@ -603,23 +613,35 @@ class PiperXRetargeter:
         crossbar_points += base_from_head[:3, 3]
         widths = np.clip(width, 0, self.gripper_limits[side])
 
-        path = GraspPath(
-            self.arm, self.offset, positions, rotations, width, fps, .015,
+        geometry = dict(
             crossbar_offset=self.crossbar_offset, crossbar_points=crossbar_points,
             tip_span=head_to_base_rotation.apply(tip_span), opening=widths,
         )
         try:
-            joints, _ = path.optimize(path.initial_path(), 70)
+            if self.device is None:
+                path = GraspPath(self.arm, self.offset, positions, rotations, width, fps, .015, **geometry)
+                joints, _ = path.optimize(path.initial_path(), 70)
+                flange, achieved, _, _, _ = path.model(joints)
+            else:
+                from humanlabel.workflows.piperx_cuda import CudaGraspPath
+
+                rotations = smooth_grasp_rotations(rotations, .10 * fps).as_matrix()
+                path = CudaGraspPath(
+                    self.arm, self.offset, positions, rotations, width, fps, .015, **geometry,
+                    crossbar_half_span=CROSSBAR_HALF_SPAN_M,
+                    max_acceleration=MAX_JOINT_ACCELERATION_RAD_S2,
+                )
+                joints, flange, matrix = path.solve()
+                achieved = Rotation.from_matrix(matrix)
         except RuntimeError as exc:
             raise RuntimeError(f"{side.title()} Piper X retargeting: {exc}") from exc
-        flange, achieved, _, _, _ = path.model(joints)
         speed = np.abs(np.diff(joints, axis=0)) * fps
         acceleration = np.abs(np.diff(joints, n=2, axis=0)) * fps**2
         if (
             not np.isfinite(joints).all()
-            or np.any(joints < self.arm.low - 2e-6)
-            or np.any(joints > self.arm.high + 2e-6)
-            or np.any(speed > self.arm.speed_limits + 2e-6)
+            or np.any(joints < self.joint_low - 2e-6)
+            or np.any(joints > self.joint_high + 2e-6)
+            or np.any(speed > self.joint_speed + 2e-6)
             or np.any(acceleration > MAX_JOINT_ACCELERATION_RAD_S2 + 2e-6)
         ):
             raise ValueError(f"{side.title()} Piper X joint angle, velocity or acceleration limit exceeded")

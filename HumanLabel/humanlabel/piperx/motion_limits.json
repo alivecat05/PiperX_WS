@@ -1,0 +1,77 @@
+{
+  "arms": {
+    "left": {
+      "home_waypoints": [
+        [
+          -0.011397000015522973,
+          0.29075440008973535,
+          -0.27047367418156126,
+          0.33838443537666063,
+          -0.1696809098788887,
+          -0.023806290997202658
+        ]
+      ],
+      "workspace_min": [
+        0.05,
+        -0.4,
+        0.05
+      ],
+      "workspace_max": [
+        0.6,
+        0.4,
+        0.65
+      ],
+      "joint_limit_stop_margin_deg": 1.0,
+      "gripper_max_m": 0.1,
+      "joint_max_speed_rad_s": 2.0,
+      "tcp_offset": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "max_speed_m_s": 0.5,
+      "max_rotation_rad_s": 2.0
+    },
+    "right": {
+      "home_waypoints": [
+        [
+          -0.03595378259108319,
+          0.443523069516799,
+          -0.353656066331611,
+          0.21572269554649912,
+          0.0,
+          -0.06695083010650249
+        ]
+      ],
+      "workspace_min": [
+        0.05,
+        -0.4,
+        0.05
+      ],
+      "workspace_max": [
+        0.6,
+        0.4,
+        0.65
+      ],
+      "joint_limit_stop_margin_deg": 1.0,
+      "gripper_max_m": 0.1,
+      "joint_max_speed_rad_s": 2.0,
+      "tcp_offset": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "max_speed_m_s": 0.5,
+      "max_rotation_rad_s": 2.0
+    }
+  },
+  "inference": {
+    "max_gripper_speed_m_s": 0.05
+  }
+}

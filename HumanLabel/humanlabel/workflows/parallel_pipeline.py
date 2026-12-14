@@ -13,7 +13,6 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from humanlabel.utils.paths import MODEL, ROOT
 
-
 PIPERX_ASSETS = ROOT / "configs/piperx"
 INTERMEDIATE_OUTPUTS = (
     ("soma.npz", "soma.npz"),
@@ -136,7 +135,7 @@ class LabelWorker:
         if piperx is not None:
             from humanlabel.workflows.piperx_retarget import PiperXRetargeter
 
-            self.retargeter = PiperXRetargeter(*piperx, self.contract["gripper_max_m"])
+            self.retargeter = PiperXRetargeter(*piperx, self.contract["gripper_max_m"], device="cuda")
         self.detector = load_detector(
             MODEL / "weights/external/detector.pt", workspace / f"yolo-{os.getpid()}"
         )
@@ -306,8 +305,11 @@ def label_parallel(
             pool.shutdown(cancel_futures=True)
 
     if failures:
-        episode, error = failures[0]
-        raise SystemExit(f"{len(failures)} 个片段失败。首个失败 {episode}: {error}")
+        details = "\n".join(
+            f"  {episode}: {type(error).__name__}: {error}"
+            for episode, error in sorted(failures, key=lambda failure: failure[0])
+        )
+        raise SystemExit(f"{len(failures)} 个片段失败。\n{details}")
     if task is None:
         live.update(f"标注完成 · {len(episodes)} 个片段", refresh=True)
 

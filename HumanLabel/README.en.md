@@ -4,11 +4,13 @@
 
 Annotate head-camera video with **wrist epose in the camera frame and thumb–index fingertip distance**.
 
+For frame-aligned `action_correct.csv`, calibrated bucket labeling and synchronized MuJoCo video, see [Piper X constraints and playback](docs/PIPERX_PLAYBACK.md) (Chinese).
+
 ## 1. Annotation pipeline
 
 **EgoHand → native smoothing → temporal-context crop recovery → epose export**
 
-This is the project's only pipeline. `label` runs the complete process for each episode and supports both a single episode and a batch of `episode_*` directories.
+`label` runs the complete process for each episode and supports both a single episode and a batch of `episode_*` directories.
 
 | Item | Details |
 |---|---|
