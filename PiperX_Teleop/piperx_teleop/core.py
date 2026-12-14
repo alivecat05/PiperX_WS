@@ -174,10 +174,12 @@ class Synchronizer:
     def sample(self, t):
         cfg = self.cfg
         self.rejection = None
+        self.waiting_for_camera = False
         tolerance = min(self.period, cfg["camera_tolerance_ms"] / 1000)
         candidates = {}
         for name, hist in self.cameras.items():
-            near = [x for x in hist.snapshot() if abs(x.t-t) <= tolerance + 1e-9
+            history = hist.snapshot()
+            near = [x for x in history if abs(x.t-t) <= tolerance + 1e-9
                     and x.value.get("sequence", x.value["frame_number"]) > self.last_frames.get(name, -1)]
             if cfg.get("require_sdk_timestamps", True):
                 if near and any(x.value.get("timestamp_basis") == "host_receive" for x in near):
@@ -185,6 +187,7 @@ class Synchronizer:
                     if not near:
                         return self._reject(f"camera_clock_not_synchronized:{name}")
             if not near:
+                self.waiting_for_camera = not history or history[-1].t < t + tolerance
                 return self._reject(f"camera_missing_or_reused:{name}")
             candidates[name] = near
         actions = {name: hist.select(t, min(self.period, cfg["action_max_age_ms"] / 1000), causal=True)

@@ -48,10 +48,12 @@ class Synchronizer:
 
     def sample(self, t):
         self.rejection = ""
+        self.waiting_for_camera = False
         tolerance = min(self.period, self.cfg["camera_tolerance_ms"]/1000)
         candidates = {}
         for name in CAMERAS:
-            near = [x for x in self.histories[name].snapshot()
+            history = self.histories[name].snapshot()
+            near = [x for x in history
                     if abs(x.t-t) <= tolerance+1e-9
                     and x.value.get("sequence", x.value["frame_number"]) > self.last_frames.get(name, -1)]
             if self.cfg["require_sdk_timestamps"]:
@@ -61,6 +63,7 @@ class Synchronizer:
                     return None
                 near = valid
             if not near:
+                self.waiting_for_camera = not history or history[-1].t < t + tolerance
                 self.rejection = f"camera_missing_or_reused:{name}"
                 return None
             candidates[name] = near

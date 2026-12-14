@@ -10,6 +10,20 @@ from scipy.spatial.transform import Rotation
 CAMERAS = ("head", "left_wrist", "right_wrist")
 
 
+def validate_intrinsics(data, cameras):
+    manifest = data / "manifest.json"
+    if not manifest.exists():
+        return
+    recorded = json.loads(manifest.read_text(encoding="utf-8-sig")).get("config", {}).get("cameras", {})
+    for name in CAMERAS:
+        expected = recorded.get(name, {}).get("serial")
+        actual = cameras[name].get("serial")
+        if expected and actual and str(expected) != str(actual):
+            raise ValueError(f"{name}: intrinsics camera serial {actual} does not match recorded camera {expected}; "
+                             "read intrinsics for the recorded camera using read_intrinsics.py --config "
+                             f'"{manifest}" --output <intrinsics.json>')
+
+
 def transform(rotation, translation):
     result = np.eye(4)
     result[:3, :3], result[:3, 3] = rotation, np.asarray(translation).reshape(3)
@@ -68,7 +82,8 @@ def fuse(poses):
     return transform(Rotation.from_matrix(poses[keep, :3, :3]).mean().as_matrix(), poses[keep, :3, 3].mean(axis=0)), keep
 
 
-def solve_base(robot, wrist):
+def solve_base(robot, wrist, min_inlier_ratio=.7, *, return_eye=False):
+    """Return base-from-board, optionally with TCP-from-wrist-camera."""
     robot, wrist = np.asarray(robot), np.asarray(wrist)
     if len(robot) < 20:
         raise ValueError("Need at least 20 matched wrist poses per arm")
@@ -81,8 +96,15 @@ def solve_base(robot, wrist):
                               list(wrist[train, :3, :3]), list(wrist[train, :3, 3]), method=cv2.CALIB_HAND_EYE_PARK)
     eye = transform(r, t)
     fixed, keep = fuse(robot[train] @ eye @ wrist[train])
-    if keep.mean() < .7:
-        raise ValueError("Inconsistent board poses; check input data")
+    if keep.mean() < min_inlier_ratio:
+        distance, angle = residual(robot[train] @ eye @ wrist[train], fixed)
+        raise ValueError(f"Inconsistent board poses: kept {keep.sum()}/{len(keep)} "
+                         f"({keep.mean():.1%}) training samples within 15 mm / 3 degree; "
+                         f"need at least {min_inlier_ratio:.0%}. "
+                         f"Training RMS: {np.sqrt(np.mean(distance**2))*1000:.2f} mm, "
+                         f"{np.rad2deg(np.sqrt(np.mean(angle**2))):.2f} degree. "
+                         "Check camera intrinsics, image/robot synchronization, rigid wrist-camera mounting "
+                         "and that the board stayed fixed; output not saved")
     retained_robot, retained_wrist = robot[train][keep], wrist[train][keep]
     motion = Rotation.from_matrix(retained_robot[0, :3, :3].T @ retained_robot[:, :3, :3]).as_rotvec()
     if np.linalg.svd(motion, compute_uv=False)[1]/np.sqrt(len(motion)) < .1:
@@ -97,7 +119,15 @@ def solve_base(robot, wrist):
           f"{np.rad2deg(np.sqrt(np.mean(angle**2))):.2f} degree")
     if not np.isfinite(eye).all() or np.sqrt(np.mean(distance**2)) > .015 or np.sqrt(np.mean(angle**2)) > np.deg2rad(3):
         raise ValueError("Independent validation failed; output not saved")
-    return fixed
+    return (fixed, eye) if return_eye else fixed
+
+
+def write_transforms(path, transforms):
+    text = "".join(key+":\n"+"".join("  - "+json.dumps(row)+"\n" for row in value.tolist())
+                   for key, value in transforms.items())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    print(f"Saved {path}")
 
 
 def main(argv=None):
@@ -109,9 +139,19 @@ def main(argv=None):
     parser.add_argument("--legacy-pattern", action=argparse.BooleanOptionalAction, default=True,
                         help="Use the old even-row ChArUco layout (default; --no-legacy-pattern for new boards)")
     parser.add_argument("--output", type=Path, default=Path("calibration/extrinsics.yaml"))
+    parser.add_argument("--wrist-output", type=Path,
+                        help="Also save wrist camera optical frame to measured TCP transforms (meters)")
+    parser.add_argument("--min-inlier-ratio", type=float, default=.7,
+                        help="Minimum retained training fraction before Park refit (default: 0.7); "
+                             "held-out validation limits remain 15 mm / 3 degree")
     args = parser.parse_args(argv)
-    rows = [json.loads(line) for line in (args.data/"samples.jsonl").read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+    if not 0 < args.min_inlier_ratio <= 1:
+        parser.error("--min-inlier-ratio must be in (0, 1]")
+    if args.wrist_output is not None and args.wrist_output.resolve() == args.output.resolve():
+        parser.error("--wrist-output and --output must be different files")
     cameras = json.loads(args.intrinsics.read_text(encoding="utf-8-sig"))
+    validate_intrinsics(args.data, cameras)
+    rows = [json.loads(line) for line in (args.data/"samples.jsonl").read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     nx, ny, square, marker = args.board
     board = cv2.aruco.CharucoBoard((int(nx), int(ny)), square, marker,
                                   cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, args.dictionary)))
@@ -144,16 +184,21 @@ def main(argv=None):
             video.release()
         print(f"{name}: {len(samples[name])} valid board poses")
     head_board, _ = fuse([pair[1] for pair in samples["head"]])
-    result = {}
+    result, wrist_result = {}, {}
     for side, key in (("left_wrist", "T_Head_LeftBase"), ("right_wrist", "T_Head_RightBase")):
         if len(samples[side]) < 20:
             raise ValueError(f"{side}: need at least 20 valid timestamp-matched board poses, got {len(samples[side])}")
         pairs = np.asarray(samples[side])
-        result[key] = head_board @ np.linalg.inv(solve_base(pairs[:, 0], pairs[:, 1]))
-    text = "".join(key+":\n"+"".join("  - "+json.dumps(row)+"\n" for row in value.tolist()) for key, value in result.items())
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(text, encoding="utf-8")
-    print(f"Saved {args.output}")
+        print(f"{side}: solving Park hand-eye calibration", flush=True)
+        try:
+            fixed, eye = solve_base(pairs[:, 0], pairs[:, 1], args.min_inlier_ratio, return_eye=True)
+        except ValueError as error:
+            raise ValueError(f"{side}: {error}") from error
+        result[key] = head_board @ np.linalg.inv(fixed)
+        wrist_result["T_LeftTCP_LeftWrist" if side == "left_wrist" else "T_RightTCP_RightWrist"] = eye
+    write_transforms(args.output, result)
+    if args.wrist_output is not None:
+        write_transforms(args.wrist_output, wrist_result)
 
 
 if __name__ == "__main__":

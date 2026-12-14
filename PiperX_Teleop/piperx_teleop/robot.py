@@ -45,12 +45,24 @@ class PiperX:
             self.robot.disconnect()
             raise
 
-    def _stamp(self, message):
-        # agx_cando/python-can receive timestamps are Unix seconds.
-        stamp = float(message.timestamp) + self.clock_offset
-        if abs(time.perf_counter() - stamp) > 2:
-            raise RuntimeError("CAN timestamp is not host Unix time, or feedback is stale")
-        return stamp
+    def _stamp(self, message, field="feedback", clock=None):
+        # agx_cando timestamps are host Unix seconds at DLL reception. Re-map
+        # against a current clock pair: a Windows wall-clock adjustment must
+        # not make fresh CAN data appear stale through an old fixed offset.
+        monotonic, wall = clock if clock is not None else (time.perf_counter(), time.time())
+        received = float(message.timestamp)
+        if not np.isfinite(received):
+            raise RuntimeError(f"CAN {field} has an invalid receive timestamp: {received}")
+        if received == 0:
+            raise TimeoutError(f"CAN {field} has not received feedback yet (timestamp=0)")
+        age = wall-received
+        if received < 0 or age < -.05:
+            raise RuntimeError(f"CAN {field} timestamp is not current host Unix seconds: "
+                               f"received={received:.6f}, host={wall:.6f}, age={age:.3f}s")
+        if age > 2:
+            raise TimeoutError(f"CAN {field} feedback is stale by {age:.3f}s "
+                               f"(received={received:.6f}, host={wall:.6f})")
+        return monotonic-age
 
     def read(self):
         return self._read_feedback(allow_recovery=False)
@@ -65,6 +77,18 @@ class PiperX:
         status = self.robot.get_arm_status()
         if any(x is None for x in (pose, joints, grip, status)):
             return None
+        clock = time.perf_counter(), time.time()
+        fields = {name: self._stamp(message, name, clock)
+                  for name, message in (("tcp", pose), ("joints", joints),
+                                        ("gripper", grip), ("status", status))}
+        # SDK 1.0.0 assembles a pose from three CAN frames. Check all parts,
+        # rather than letting one fresh fragment hide two stale fragments.
+        parser = self.robot._parser
+        for name in ("end_pose_xy", "end_pose_zrx", "end_pose_ryrz", "joint_12", "joint_34", "joint_56"):
+            fragment = getattr(parser, name, None)
+            if fragment is None:
+                return None
+            fields[name] = self._stamp(fragment, name, clock)
         code = status_number(status.msg.arm_status)
         control_mode = status_number(getattr(status.msg, "ctrl_mode", 1))
         teach_status = status_number(getattr(status.msg, "teach_status", 0))
@@ -83,16 +107,6 @@ class PiperX:
             raise RuntimeError(f"Robot error: {status.msg.arm_status}, code=0x{status.msg.err_code:04x}")
         if grip.msg.mode != "width":
             raise RuntimeError("Gripper must report width in meters")
-        fields = {"tcp": self._stamp(pose), "joints": self._stamp(joints),
-                  "gripper": self._stamp(grip), "status": self._stamp(status)}
-        # SDK 1.0.0 assembles a pose from three CAN frames. Check all parts,
-        # rather than letting one fresh fragment hide two stale fragments.
-        parser = self.robot._parser
-        for name in ("end_pose_xy", "end_pose_zrx", "end_pose_ryrz", "joint_12", "joint_34", "joint_56"):
-            fragment = getattr(parser, name, None)
-            if fragment is None:
-                return None
-            fields[name] = self._stamp(fragment)
         return max(fields.values()), {
             "vector": pose_to_vector(list(pose.msg), float(grip.msg.value)),
             "joints": list(joints.msg), "source_timestamps": fields,

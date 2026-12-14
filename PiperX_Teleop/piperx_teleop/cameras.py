@@ -14,11 +14,14 @@ from .core import CAMERAS, History
 from .rgb_controls import exposure_sensors, lock_exposure, prepare_rgb
 
 LOG = logging.getLogger(__name__)
+DELIVERY_SLOTS = 4  # One producer and one FIFO reader per camera.
 
 
 def _diagnostics():
     return dict(received_frames=0, source_gaps=0, timeouts=0, reconnects=0,
-                timestamp_rejections=0, max_receive_gap_ms=0., delivery_drops=0)
+                timestamp_rejections=0, timestamp_regressions=0, max_receive_gap_ms=0.,
+                delivery_drops=0, late_deliveries=0, sdk_queue_peak=0,
+                clock_adjustments=0, unsynchronized_frames=0)
 
 
 def frame_timestamp(timestamp_ms, domain, receive, wall_offset, latency_ms=0):
@@ -83,10 +86,11 @@ class Cameras:
         ctx = multiprocessing.get_context("spawn")
         self.capture_stop = ctx.Event()
         for name in CAMERAS:
-            cfg = self.cfg["cameras"][name]
+            cfg = dict(self.cfg["cameras"][name],
+                       require_sdk_timestamps=self.cfg["sync"].get("require_sdk_timestamps", True))
             shape = (cfg["height"], cfg["width"], 3)
-            buffer = ctx.RawArray("B", math.prod(shape))
-            available = ctx.Semaphore(1)
+            buffer = ctx.RawArray("B", DELIVERY_SLOTS * math.prod(shape))
+            available = ctx.Semaphore(DELIVERY_SLOTS)
             receiver, sender = ctx.Pipe(duplex=False)
             process = ctx.Process(target=_capture_camera, name=f"rgb-{name}", daemon=True,
                                   args=(cfg, self.cfg["realsense"], self.capture_stop,
@@ -111,7 +115,8 @@ class Cameras:
         self.threads.append(thread)
 
     def _receive(self, name, receiver, buffer, shape, available):
-        image = np.frombuffer(buffer, dtype=np.uint8).reshape(shape)
+        images = np.frombuffer(buffer, dtype=np.uint8).reshape(-1, *shape)
+        late = 0
         settings = None
         try:
             with receiver:
@@ -119,14 +124,17 @@ class Cameras:
                     stamp, frame, stats, error = receiver.recv()
                     if frame is not None:
                         try:
-                            frame["bgr"] = image.copy()
+                            frame["bgr"] = images[frame.pop("slot")].copy()
                         finally:
                             available.release()
+                        if time.perf_counter() - stamp > self.cfg["sync"]["delay_ms"]/1000:
+                            late += 1
                         self.histories[name].add(stamp, frame)
                         if settings is None:
                             settings = self.exposure_settings[name] = frame["exposure_settings"]
                             LOG.info("%s RGB only; locked exposure/gain: %s", name, settings)
                     previous_reconnects = self.diagnostics[name]["reconnects"]
+                    stats["late_deliveries"] = late
                     self.diagnostics[name] = stats
                     if error:
                         self.errors[name] = error
@@ -206,7 +214,9 @@ class _RealSenseCapture:
         self.cfg, self.stop = cfg, stop
         self.is_d405 = cfg["model"] == "D405"
         self.available, self.sender = available, sender
-        self.image = np.frombuffer(buffer, dtype=np.uint8).reshape(cfg["height"], cfg["width"], 3)
+        self.images = np.frombuffer(buffer, dtype=np.uint8).reshape(-1, cfg["height"], cfg["width"], 3)
+        self.slot = 0
+        self.last_stamp = -math.inf
         self.sequence = 0
         self.exposure_settings = None
         self.stats = _diagnostics()
@@ -220,20 +230,20 @@ class _RealSenseCapture:
         return any(device.supports(serial) and device.get_info(serial) == self.cfg["serial"]
                    for device in context.query_devices())
 
-    def wait_for_frames(self, pipe):
-        if not self.is_d405:
-            return pipe.try_wait_for_frames(500)
-        # try_wait_for_frames can spend much longer than its timeout reopening a lost USB device.
-        deadline = time.perf_counter() + .5
-        while not self.stop.is_set():
-            frames = pipe.poll_for_frames()
-            if frames:
-                return True, frames
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0:
-                break
-            self.stop.wait(min(.004, remaining))
-        return False, None
+    def _deliver(self, stamp, frame, metadata):
+        # Advance the ring only on successful sends. Missing input frames
+        # and failed acquisitions must never advance past an unread slot.
+        if not self.available.acquire(block=False):
+            self.stats["delivery_drops"] += 1
+            return
+        try:
+            np.copyto(self.images[self.slot], np.asanyarray(frame.get_data()))
+            metadata["slot"] = self.slot
+            self.sender.send((stamp, metadata, self.stats, None))
+        except Exception:
+            self.available.release()
+            raise
+        self.slot = (self.slot + 1) % len(self.images)
 
     def stream(self, context):
         pipe = None
@@ -243,7 +253,10 @@ class _RealSenseCapture:
             pipe = rs.pipeline(context)
             rs_cfg = rs.config()
             prepare_rgb(rs_cfg, rs, cfg)
-            profile = pipe.start(rs_cfg)  # Fail clearly if the selected profile isn't supported.
+            # Native SDK queue absorbs short scheduler stalls. Waiting here
+            # also avoids pipeline.wait_for_frames reopening a missing D405.
+            frames = rs.frame_queue(DELIVERY_SLOTS, keep_frames=True)
+            profile = pipe.start(rs_cfg, queue=frames)
             actual = profile.get_device().get_info(rs.camera_info.name)
             if cfg["model"] not in actual:
                 raise ValueError(f"expected {cfg['model']}, found {actual}")
@@ -258,11 +271,12 @@ class _RealSenseCapture:
                     sensor.set_option(rs.option.enable_auto_exposure, 1)
             warmup_until = time.perf_counter()+2
             wall_offset = time.perf_counter() - time.time()
+            last_synced = warmup_until
             previous_number = previous_receive = None
             consecutive_timeouts = 0
             stats = self.stats
             while not self.stop.is_set():
-                arrived, frames = self.wait_for_frames(pipe)
+                arrived, queued = frames.try_wait_for_frame(500)
                 if not arrived:
                     if self.stop.is_set():
                         return
@@ -273,8 +287,11 @@ class _RealSenseCapture:
                         raise RuntimeError(f"No camera frames for {consecutive_timeouts/2:g} seconds")
                     continue
                 consecutive_timeouts = 0
-                frame = frames.get_color_frame()
+                stats["sdk_queue_peak"] = max(stats["sdk_queue_peak"], frames.size())
+                frame = queued.as_frameset().get_color_frame()
                 if not frame:
+                    if time.perf_counter() - last_synced > 2:
+                        raise RuntimeError("No usable RGB frames for 2 seconds")
                     continue
                 receive = time.perf_counter()
                 if self.exposure_settings is None:
@@ -290,27 +307,42 @@ class _RealSenseCapture:
                 previous_number, previous_receive = number, receive
                 domain = frame.get_frame_timestamp_domain()
                 device_ms = frame.get_timestamp()
+                # A system clock step must not invalidate every subsequent
+                # global/system timestamp until the app is restarted.
+                before = time.perf_counter()
+                wall = time.time()
+                after = time.perf_counter()
+                offset = (before + after)/2 - wall
+                if after - before < .005 and abs(offset - wall_offset) > .05:
+                    wall_offset = offset
+                    stats["clock_adjustments"] += 1
                 try:
                     stamp, basis = frame_timestamp(device_ms, domain, receive, wall_offset, cfg["latency_ms"])
                 except RuntimeError as error:
                     stats["timestamp_rejections"] += 1
+                    if receive - last_synced > 2:
+                        raise RuntimeError("Persistent invalid RGB timestamps") from error
                     self.report(str(error))
                     continue
-                self.sequence += 1  # Hardware frame numbers may reset after reconnecting.
-                # Only overwrite the shared slot after the reader has copied it.
-                if not self.available.acquire(block=False):
-                    stats["delivery_drops"] += 1
+                if basis == "host_receive" and cfg.get("require_sdk_timestamps", True):
+                    stats["unsynchronized_frames"] += 1
+                    if receive - last_synced > 2:
+                        raise RuntimeError("RGB stream lost SDK clock synchronization")
+                if stamp <= self.last_stamp:
+                    stats["timestamp_regressions"] += 1
+                    if receive - last_synced > 2:
+                        raise RuntimeError("Persistent non-increasing RGB timestamps")
+                    self.report("相机时间戳未递增，帧已拒绝")
                     continue
-                try:
-                    np.copyto(self.image, np.asanyarray(frame.get_data()))
-                except Exception:
-                    self.available.release()
-                    raise
-                self.sender.send((stamp, {
+                if basis != "host_receive" or not cfg.get("require_sdk_timestamps", True):
+                    last_synced = receive
+                self.last_stamp = stamp
+                self.sequence += 1  # Hardware frame numbers may reset after reconnecting.
+                self._deliver(stamp, frame, {
                     "frame_number": number, "sequence": self.sequence, "device_ms": device_ms,
                     "exposure_locked": True, "depth_enabled": False,
                     "exposure_settings": self.exposure_settings,
-                    "clock": str(domain), "timestamp_basis": basis, "receive_s": receive}, stats, None))
+                    "clock": str(domain), "timestamp_basis": basis, "receive_s": receive})
         finally:
             if pipe is not None:
                 try:

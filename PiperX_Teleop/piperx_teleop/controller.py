@@ -42,6 +42,7 @@ class Controller:
         self.enable_since = dict.fromkeys(ARMS, None)
         self.sync = Synchronizer(cameras.histories, self.states, self.actions, cfg["sync"], 1/cfg["record_hz"])
         self.recorder = Recorder(cfg["output"], cfg, mock)
+        self.recorder.camera_diagnostics = getattr(cameras, "diagnostics", {})
         self.capture = CaptureSelection(self.recorder, cfg["task"])
         self.operator = OperatorControls(self)
         self.record_end_t = None
@@ -709,7 +710,8 @@ class Controller:
         self._finish_record()
         if not self.recorder.active:
             return
-        limit = now - self.cfg["sync"]["delay_ms"] / 1000
+        cutoff = now - self.cfg["sync"]["delay_ms"] / 1000
+        limit = cutoff
         if self.record_end_t is not None:
             limit = min(limit, self.record_end_t)
         while self.next_record_t <= limit:
@@ -718,6 +720,10 @@ class Controller:
             sample = self.sync.sample(self.next_record_t)
             if sample:
                 self.recorder.add(sample, self.grid_index)
+            elif (self.sync.waiting_for_camera
+                  and cutoff - self.next_record_t < min(2*self.sync.period, 2/30)):
+                # Retry this grid on a later tick without blocking robot control.
+                break
             else:
                 self.recorder.drop(self.sync.rejection or "synchronization_missing")
             self.grid_index += 1

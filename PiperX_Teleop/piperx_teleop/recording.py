@@ -33,6 +33,7 @@ class Recorder:
         self.max_synchronization_span_s = 0.
         self.missing_run = self.longest_missing_run = 0
         self.writes = History()
+        self.camera_diagnostics = {}
 
     @property
     def active(self):
@@ -88,6 +89,9 @@ class Recorder:
         self.end_time = None
         self.reason, self.complete = "controller_stop", True
         self.config_snapshot = copy.deepcopy(self.cfg)
+        self.missing_until = 0
+        self.queue_high_watermark = 0
+        self.camera_start = self._camera_snapshot()
         for key in ("task", "task_id", "capture_index"):
             self.config_snapshot.pop(key, None)
         group_bytes = sum(c["width"]*c["height"]*3 for c in self.cfg["cameras"].values())
@@ -110,6 +114,7 @@ class Recorder:
             self.drop_reasons["grid_gap"] += unreported
         try:
             self.queue.put_nowait((sample, grid_index))
+            self.queue_high_watermark = max(self.queue_high_watermark, self.queue.qsize())
             self.last_grid_index = grid_index
             self.missing_run = 0
             if self.first_sample_t is None:
@@ -118,6 +123,7 @@ class Recorder:
         except Full:
             self.drop("writer_queue_full")
             self.last_grid_index, self.missing_run = grid_index, 0
+            self.missing_until = grid_index + 1
             return False
         return True
 
@@ -126,6 +132,7 @@ class Recorder:
         self.drop_reasons[reason] += 1
         self.missing_run += 1
         self.longest_missing_run = max(self.longest_missing_run, self.missing_run)
+        self.missing_until = self.last_grid_index + 1 + self.missing_run
 
     def _disk_row(self, sample, grid_index):
         """Persist Unix seconds only; the acquisition clock remains monotonic internally."""
@@ -181,9 +188,14 @@ class Recorder:
                 timeline = VideoTimeline(self.config_snapshot, self.start_time, robot=True)
                 # The producer requests completion without waiting for the disk.
                 while not self.finished.is_set() or not self.queue.empty():
+                    # Snapshot before get: a concurrent add followed by a drop
+                    # must never let a placeholder overtake a queued real frame.
+                    missing_until = self.missing_until
                     try:
                         item = self.queue.get(timeout=.02)
                     except Empty:
+                        for frame, index in timeline.finish(missing_until):
+                            self._write_frame(frame, index, videos, stream, actions)
                         continue
                     sample, grid_index = item
                     for frame, index in timeline.accept(sample, grid_index):
@@ -249,6 +261,7 @@ class Recorder:
         if not self.active:
             return
         self.reason, self.complete, self.end_time = reason, complete, end_time
+        self.camera_end = self._camera_snapshot()
         self.finished.set()
 
     def wait(self, timeout=None):
@@ -256,6 +269,9 @@ class Recorder:
         if self.thread is not None:
             self.thread.join(timeout)
         return not self.busy
+
+    def _camera_snapshot(self):
+        return {name: dict(stats) for name, stats in self.camera_diagnostics.items()}
 
     def _manifest(self, status, reason):
         manifest = {
@@ -265,6 +281,10 @@ class Recorder:
             "video_duration_s": self.count/self.cfg["record_hz"],
             "capture_duration_s": self.end_time-self.start_time if self.end_time is not None else None,
             "drop_reasons": dict(self.drop_reasons),
+            "camera_diagnostics_start": self.camera_start,
+            "camera_diagnostics": self.camera_end if self.finished.is_set() else self._camera_snapshot(),
+            "writer_diagnostics": {"queue_capacity": self.queue.maxsize,
+                                   "queue_high_watermark": self.queue_high_watermark},
             "effective_fps": ((self.valid_count-1)/(self.last_sample_t-self.first_sample_t)
                 if self.valid_count > 1 and self.last_sample_t > self.first_sample_t else 0.),
             "synchronization_max_span_s": 1 / self.config_snapshot["record_hz"],

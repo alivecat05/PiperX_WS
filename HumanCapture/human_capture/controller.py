@@ -114,6 +114,10 @@ class Controller:
                         break
                     sample = self.sync.sample(t)
                     if sample is None:
+                        # Revisit this grid on the next tick if a camera can
+                        # still catch up. Never sleep or widen the match window.
+                        if self.sync.waiting_for_camera and cutoff - t < 2*self.sync.period:
+                            break
                         self.recorder.drop(self.sync.rejection)
                     else:
                         self.recorder.add(sample, self.grid_index)

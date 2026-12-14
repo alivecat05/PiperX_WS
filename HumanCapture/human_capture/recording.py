@@ -67,6 +67,7 @@ class Recorder:
             raise ValueError(f"序号已存在，禁止覆盖：{path}") from None
         self.path, self.task, self.capture_index = path, task, capture_index
         self.config_snapshot = copy.deepcopy(self.cfg)
+        self.camera_start = copy.deepcopy(self.camera_diagnostics)
         self.config_snapshot["task"] = task
         self.count = self.dropped = self.valid_count = self.placeholder_count = 0
         self.drop_reasons = Counter()
@@ -74,6 +75,7 @@ class Recorder:
         self.first_t = self.last_t = None
         self.last_grid = -1
         self.reported_missing = 0
+        self.missing_until = 0
         self.max_span = 0.
         self.queue_high_watermark = 0
         self.encode_total_s = self.max_encode_s = 0.
@@ -102,6 +104,7 @@ class Recorder:
         self.dropped += 1
         self.reported_missing += 1
         self.drop_reasons[reason] += 1
+        self.missing_until = self.last_grid + 1 + self.reported_missing
 
     def add(self, sample, grid_index):
         if self.error:
@@ -119,6 +122,7 @@ class Recorder:
         except Full:
             self.drop("writer_queue_full")
             self.last_grid, self.reported_missing = grid_index, 0
+            self.missing_until = grid_index + 1
             return False
         self.last_grid, self.reported_missing = grid_index, 0
         self.queue_high_watermark = max(self.queue_high_watermark, self.queue.qsize())
@@ -167,9 +171,14 @@ class Recorder:
                     *[f"{n}_frame_number" for n in CAMERAS], "synchronization_span_s", "sample_valid", "frame_status"])
                 timeline = VideoTimeline(self.config_snapshot, self.start_time)
                 while not self.finished.is_set() or not self.queue.empty():
+                    # Snapshot before get: a concurrent add followed by a drop
+                    # must never let a placeholder overtake a queued real frame.
+                    missing_until = self.missing_until
                     try:
                         sample, grid = self.queue.get(timeout=.02)
                     except Empty:
+                        for frame, index in timeline.finish(missing_until):
+                            self._write_frame(frame, index, videos, samples, csv_writer)
                         continue
                     for frame, index in timeline.accept(sample, grid):
                         self._write_frame(frame, index, videos, samples, csv_writer)
@@ -260,6 +269,7 @@ class Recorder:
             "video_duration_s": self.count/self.cfg["record_hz"],
             "capture_duration_s": self.end_time-self.start_time if self.end_time is not None else None,
             "dropped_grid_ticks": self.dropped, "drop_reasons": dict(self.drop_reasons),
+            "camera_diagnostics_start": self.camera_start,
             "camera_diagnostics": self.camera_diagnostics,
             "writer_diagnostics": {"queue_capacity": self.queue.maxsize,
                 "queue_high_watermark": self.queue_high_watermark,

@@ -61,7 +61,8 @@ class Cameras:
         self.diagnostics = {n: dict(received_frames=0, source_gaps=0, timeouts=0,
                                     reconnects=0, timestamp_rejections=0, timestamp_regressions=0,
                                     max_receive_gap_ms=0., sdk_queue_depth=0, sdk_queue_peak=0,
-                                    processing_ms=0., max_processing_ms=0.)
+                                    processing_ms=0., max_processing_ms=0., late_deliveries=0,
+                                    clock_adjustments=0, unsynchronized_frames=0)
                             for n in CAMERAS}
         self.sequences = dict.fromkeys(CAMERAS, 0)
         self.exposure_settings = {}
@@ -82,8 +83,19 @@ class Cameras:
             thread.start()
 
     def _worker(self, name):
+        cfg = self.cfg["cameras"][name]
         while not self.stop_event.is_set():
             try:
+                # pipeline.start can hold the GIL during device lookup, stalling
+                # the other two readers, the synchronizer and the writer.
+                if (not self.mock and cfg["model"] == "D405"
+                        and self.diagnostics[name]["reconnects"]):
+                    import pyrealsense2 as rs
+                    serial = rs.camera_info.serial_number
+                    if not any(d.supports(serial) and d.get_info(serial) == cfg["serial"]
+                               for d in self.context.query_devices()):
+                        self.stop_event.wait(.5)
+                        continue
                 self._stream(name)
                 return
             except Exception as error:
@@ -156,6 +168,7 @@ class Cameras:
                     sensor.set_option(rs.option.enable_auto_exposure, 1)
             warmup_until = time.perf_counter()+2
             wall_offset = time.perf_counter() - time.time()
+            last_synced = warmup_until
             consecutive_timeouts = 0
             while not self.stop_event.is_set():
                 arrived, queued_frame = frame_queue.try_wait_for_frame(500)
@@ -168,9 +181,10 @@ class Cameras:
                         raise RuntimeError("No camera frames for 2 seconds")
                     continue
                 consecutive_timeouts = 0
-                frames = queued_frame.as_frameset()
-                frame = frames.get_color_frame()
+                frame = queued_frame.as_frameset().get_color_frame()
                 if not frame:
+                    if time.perf_counter() - last_synced > 2:
+                        raise RuntimeError("No usable RGB frames for 2 seconds")
                     continue
                 receive = time.perf_counter()
                 if name not in self.exposure_settings:
@@ -186,12 +200,27 @@ class Cameras:
                 stats["sdk_queue_peak"] = max(stats["sdk_queue_peak"], stats["sdk_queue_depth"])
                 domain = frame.get_frame_timestamp_domain()
                 device_ms = frame.get_timestamp()
+                # A system clock step must not invalidate every subsequent
+                # global/system timestamp until the app is restarted.
+                before = time.perf_counter()
+                wall = time.time()
+                after = time.perf_counter()
+                offset = (before + after)/2 - wall
+                if after - before < .005 and abs(offset - wall_offset) > .05:
+                    wall_offset = offset
+                    stats["clock_adjustments"] += 1
                 try:
                     stamp, basis = frame_timestamp(device_ms, domain, receive, wall_offset, cfg["latency_ms"])
                 except RuntimeError as error:
                     stats["timestamp_rejections"] += 1
+                    if receive - last_synced > 2:
+                        raise RuntimeError("Persistent invalid RGB timestamps") from error
                     self.errors[name] = str(error)
                     continue
+                if basis == "host_receive":
+                    stats["unsynchronized_frames"] += 1
+                    if receive - last_synced > 2:
+                        raise RuntimeError("RGB stream lost SDK clock synchronization")
                 self.sequences[name] += 1  # Hardware frame numbers may reset after reconnecting.
                 accepted = self.histories[name].add(stamp, {"bgr": np.asanyarray(frame.get_data()).copy(),
                     "frame_number": number, "sequence": self.sequences[name], "device_ms": device_ms,
@@ -202,8 +231,14 @@ class Cameras:
                 stats["max_processing_ms"] = max(stats["max_processing_ms"], stats["processing_ms"])
                 if not accepted:
                     stats["timestamp_regressions"] += 1
+                    if receive - last_synced > 2:
+                        raise RuntimeError("Persistent non-increasing RGB timestamps")
                     self.errors[name] = "相机时间戳未递增，帧已拒绝；详情见诊断日志"
                     continue
+                if basis != "host_receive":
+                    last_synced = receive
+                if time.perf_counter() - stamp > self.cfg["sync"]["delay_ms"]/1000:
+                    stats["late_deliveries"] += 1
                 self.errors.pop(name, None)
         finally:
             if pipe is not None:

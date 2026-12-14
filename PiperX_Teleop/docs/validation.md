@@ -1,5 +1,20 @@
 # 验证与边界
 
+## 2026-12-14 相机传帧与断流恢复
+
+在本地实录 `episode_022` 中，左腕相机第 2415–2779 个网格缺失（从 0 开始计数），恢复时硬件帧号回到 1。第 2796–2808 个网格又缺失 13 帧，对应 `writer_queue_full`。帧号重置本身无法确定首次断流原因。
+
+用三路全分辨率合成画面模拟同样长的缺口，旧版恢复后额外丢 7 帧。断流期间及时写占位帧后，额外丢帧为 0。用本地实录画面离线复测，写入队列峰值为 1/15。三路视频各解码出 440 帧，CSV 和 JSONL 各有 440 行数据，其中 75 行有效、365 行占位，片段为 `incomplete`。模拟 SDK 验证了缓冲区回绕、超时、时间戳异常和延迟到帧，未连接相机或机械臂。
+
+每路使用 SDK 原生队列和 4 个共享图像槽。只有在当前缺帧且仍可能匹配时，才在后续控制周期重试，最多增加约 67 ms 的录制等待。控制线程不等待相机，原有相机、动作和反馈时间容差保持不变。
+
+排查某一段时，在 `manifest.json` 中按相机对比 `camera_diagnostics_start` 和 `camera_diagnostics` 的累计计数，再核对 `drop_reasons`。
+
+- `source_gaps` 表示源帧号跳号。结合 `timeouts`、`reconnects` 及 `outputs/logs/teleop.log` 判断发生时段。
+- `delivery_drops` 表示跨进程共享槽已满，`late_deliveries` 表示进入主进程时超过配置的同步延迟。迟到的画面仍可能被匹配。
+- `timestamp_rejections`、`timestamp_regressions`、`unsynchronized_frames` 和 `clock_adjustments` 分别记录时间戳映射无效、未递增、缺少 SDK 同步时钟和主机时钟映射调整。
+- `writer_queue_full` 表示写入队列已满。可在 `writer_diagnostics` 核对本段队列峰值和容量。
+
 ## 2026-11-09 本次验证
 
 - 按用户要求回退到 `2026-11-09-freeze-filtered-target`，当前 **263 项软件测试通过**，使用当前目录 `.conda/envs/teleop` 环境。加减速轨迹模块、刹停流程、对应参数、界面提示、测试和项目依赖已撤回，保留原 40 ms 自适应滤波与 1:1 位移配置。本次未由代理发送实机运动指令。
